@@ -2,21 +2,15 @@
 
 const http = require('http');
 const express = require('express');
-const mongoose = require('mongoose');
 const plivo = require('plivo');
 const axios = require('axios');
 const { Server } = require('socket.io');
-const Agent = require('./models/Agent');
-const Team = require('./models/Team');
-const CallLog = require('./models/CallLog');
-const Settings = require('./models/Settings');
-const VirtualNumber = require('./models/VirtualNumber');
 const roundRobinRouter = require('./services/RoundRobinRouter');
+const db = require('./lib/db');
 
 const app = express();
 const server = http.createServer(app);
 const port = process.env.PORT || 3000;
-const mongoUri = process.env.MONGO_URI;
 const n8nWebhookUrl = process.env.N8N_WEBHOOK_URL;
 const leadConnectorWebhookUrl = process.env.LEADCONNECTOR_WEBHOOK_URL;
 
@@ -33,6 +27,18 @@ const io = new Server(server, {
     origin: '*',
     methods: ['GET', 'POST']
   }
+});
+
+app.use((req, res, next) => {
+  res.header('Access-Control-Allow-Origin', process.env.FRONTEND_ORIGIN || 'http://localhost:5173');
+  res.header('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+
+  next();
 });
 
 app.use(express.json());
@@ -65,7 +71,7 @@ async function postJsonIfConfigured(url, payload, label) {
 }
 
 async function getWebhookSettings() {
-  const settings = await Settings.findOne({ key: 'global' }).lean();
+  const settings = await db.getSettings();
   const crmPopupWebhook = settings?.webhooks?.crmPopupWebhook || leadConnectorWebhookUrl || '';
   const postCallWebhook = settings?.webhooks?.postCallWebhook || n8nWebhookUrl || '';
 
@@ -82,26 +88,13 @@ async function findTeamByDialedNumber(rawNumber) {
     return null;
   }
 
-  const ownedNumber = await VirtualNumber.findOne({
-    $or: [{ number: rawNumber }, { number: normalized }]
-  })
-    .populate('team')
-    .lean();
+  const ownedNumber = await db.findVirtualNumberByNumber(rawNumber || normalized, normalizePhone);
 
   if (ownedNumber?.team) {
     return ownedNumber.team;
   }
 
-  let team = await Team.findOne({
-    $or: [{ virtualNumber: rawNumber }, { virtualNumber: normalized }]
-  }).lean();
-
-  if (!team) {
-    const teams = await Team.find({}, { name: 1, agents: 1, virtualNumber: 1 }).lean();
-    team = teams.find((item) => normalizePhone(item.virtualNumber) === normalized) || null;
-  }
-
-  return team;
+  return db.findTeamByVirtualNumber(rawNumber || normalized, normalizePhone);
 }
 
 function toSafeDate(value) {
@@ -150,15 +143,7 @@ app.post('/inbound-call', async (req, res) => {
       return res.status(200).send(response.toXML());
     }
 
-    const availableAgents = await Agent.find({
-      _id: { $in: team.agents || [] },
-      isAvailable: true
-    }).lean();
-
-    // Keep team-defined ordering for true round-robin behavior.
-    const orderedAgents = (team.agents || [])
-      .map((id) => availableAgents.find((agent) => String(agent._id) === String(id)))
-      .filter(Boolean);
+    const orderedAgents = (team.agents || []).filter((agent) => agent.isAvailable);
 
     let agent = null;
 
@@ -180,7 +165,7 @@ app.post('/inbound-call', async (req, res) => {
       return res.status(200).send(response.toXML());
     }
 
-    await Agent.updateOne({ _id: agent._id }, { $set: { lastCallTime: new Date() } });
+    await db.updateAgent(agent._id, { lastCallTime: new Date().toISOString() });
 
     if (team.stickyAgent) {
       roundRobinRouter.setStickyAgent(team._id, callerNumber, agent._id);
@@ -246,7 +231,7 @@ app.post('/dial-action', async (req, res) => {
     response.addSpeak("We're sorry, all our agents are busy. Please try again later.");
     response.addHangup();
 
-    await CallLog.create({
+    await db.createCallLog({
       callUuid,
       callerNumber: from,
       dialedNumber: to,
@@ -338,7 +323,7 @@ app.post('/call-status', async (req, res) => {
       answeredBy: callPayload.AnsweredBy
     };
 
-    await CallLog.create({
+    await db.createCallLog({
       callUuid: callPayload.CallUUID,
       callerNumber: callPayload.From,
       dialedNumber: callPayload.To,
@@ -391,19 +376,10 @@ app.put('/settings/webhooks', async (req, res) => {
     const crmPopupWebhook = String(req.body.crmPopupWebhook || '').trim();
     const postCallWebhook = String(req.body.postCallWebhook || '').trim();
 
-    const updated = await Settings.findOneAndUpdate(
-      { key: 'global' },
-      {
-        $set: {
-          key: 'global',
-          webhooks: {
-            crmPopupWebhook,
-            postCallWebhook
-          }
-        }
-      },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    ).lean();
+    const updated = await db.upsertSettings({
+      crmPopupWebhook,
+      postCallWebhook
+    });
 
     res.status(200).json({
       crmPopupWebhook: updated.webhooks.crmPopupWebhook || '',
@@ -458,25 +434,11 @@ app.post('/settings/webhooks/test', async (req, res) => {
 app.get('/call-logs', async (req, res) => {
   try {
     const { startDate, endDate, teamId } = req.query;
-    const query = {};
-
-    if (teamId) {
-      query.team = teamId;
-    }
-
-    if (startDate || endDate) {
-      query.eventTimestamp = {};
-      if (startDate) {
-        query.eventTimestamp.$gte = new Date(startDate);
-      }
-      if (endDate) {
-        const inclusiveEnd = new Date(endDate);
-        inclusiveEnd.setHours(23, 59, 59, 999);
-        query.eventTimestamp.$lte = inclusiveEnd;
-      }
-    }
-
-    const callLogs = await CallLog.find(query).sort({ eventTimestamp: -1 }).limit(500).lean();
+    const callLogs = await db.listCallLogs({
+      teamId,
+      startDate: startDate ? new Date(startDate).toISOString() : null,
+      endDate: endDate ? new Date(new Date(endDate).setHours(23, 59, 59, 999)).toISOString() : null
+    });
     res.status(200).json(callLogs);
   } catch (error) {
     console.error('Error in GET /call-logs:', error);
@@ -502,7 +464,7 @@ app.post('/agent-answer', async (req, res) => {
 
 app.get('/agents', async (req, res) => {
   try {
-    const agents = await Agent.find().sort({ createdAt: -1 });
+    const agents = await db.listAgents();
     res.status(200).json(agents);
   } catch (error) {
     console.error('Error in GET /agents:', error);
@@ -512,7 +474,7 @@ app.get('/agents', async (req, res) => {
 
 app.post('/agents', async (req, res) => {
   try {
-    const agent = await Agent.create(req.body);
+    const agent = await db.createAgent(req.body);
     res.status(201).json(agent);
   } catch (error) {
     console.error('Error in POST /agents:', error);
@@ -522,13 +484,11 @@ app.post('/agents', async (req, res) => {
 
 app.delete('/agents/:id', async (req, res) => {
   try {
-    const deletedAgent = await Agent.findByIdAndDelete(req.params.id);
+    const deletedAgent = await db.deleteAgent(req.params.id);
 
     if (!deletedAgent) {
       return res.status(404).json({ ok: false, error: 'Agent not found' });
     }
-
-    await Team.updateMany({}, { $pull: { agents: deletedAgent._id } });
     res.status(200).json({ ok: true });
   } catch (error) {
     console.error('Error in DELETE /agents/:id:', error);
@@ -538,7 +498,7 @@ app.delete('/agents/:id', async (req, res) => {
 
 app.get('/teams', async (req, res) => {
   try {
-    const teams = await Team.find().populate('agents').sort({ createdAt: -1 });
+    const teams = await db.listTeams();
     res.status(200).json(teams);
   } catch (error) {
     console.error('Error in GET /teams:', error);
@@ -548,15 +508,14 @@ app.get('/teams', async (req, res) => {
 
 app.post('/teams', async (req, res) => {
   try {
-    const team = await Team.create({
+    const team = await db.createTeam({
       name: req.body.name,
       virtualNumber: req.body.virtualNumber,
       agents: req.body.agents || [],
       distributionMode: req.body.distributionMode || 'round-robin',
       stickyAgent: Boolean(req.body.stickyAgent)
     });
-    const populatedTeam = await Team.findById(team._id).populate('agents');
-    res.status(201).json(populatedTeam);
+    res.status(201).json(team);
   } catch (error) {
     console.error('Error in POST /teams:', error);
     res.status(400).json({ ok: false, error: error.message });
@@ -581,10 +540,13 @@ app.patch('/teams/:id', async (req, res) => {
       updatePayload.stickyAgent = Boolean(updatePayload.stickyAgent);
     }
 
-    const updatedTeam = await Team.findByIdAndUpdate(req.params.id, updatePayload, {
-      new: true,
-      runValidators: true
-    }).populate('agents');
+    const updatedTeam = await db.updateTeam(req.params.id, {
+      name: updatePayload.name,
+      virtualNumber: updatePayload.virtualNumber,
+      agents: updatePayload.agents,
+      distributionMode: updatePayload.distributionMode,
+      stickyAgent: updatePayload.stickyAgent
+    });
 
     if (!updatedTeam) {
       return res.status(404).json({ ok: false, error: 'Team not found' });
@@ -599,7 +561,7 @@ app.patch('/teams/:id', async (req, res) => {
 
 app.delete('/teams/:id', async (req, res) => {
   try {
-    const deletedTeam = await Team.findByIdAndDelete(req.params.id);
+    const deletedTeam = await db.deleteTeam(req.params.id);
 
     if (!deletedTeam) {
       return res.status(404).json({ ok: false, error: 'Team not found' });
@@ -649,7 +611,7 @@ app.get('/virtual-numbers/search', async (req, res) => {
 
 app.get('/virtual-numbers', async (req, res) => {
   try {
-    const storedNumbers = await VirtualNumber.find().populate('team').sort({ createdAt: -1 }).lean();
+    const storedNumbers = await db.listVirtualNumbers();
     const byNumber = new Map(storedNumbers.map((item) => [normalizePhone(item.number), item]));
 
     let plivoOwned = [];
@@ -704,19 +666,13 @@ app.post('/virtual-numbers/buy', async (req, res) => {
 
     await plivoClient.numbers.buy(number);
 
-    const savedNumber = await VirtualNumber.findOneAndUpdate(
-      { number },
-      {
-        $set: {
-          number,
-          countryIso,
-          areaCode,
-          type,
-          team: teamId || null
-        }
-      },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
-    ).populate('team');
+    const savedNumber = await db.upsertVirtualNumber({
+      number,
+      countryIso,
+      areaCode,
+      type,
+      teamId: teamId || null
+    });
 
     res.status(201).json(savedNumber);
   } catch (error) {
@@ -728,32 +684,16 @@ app.post('/virtual-numbers/buy', async (req, res) => {
 app.patch('/virtual-numbers/:id/assign', async (req, res) => {
   try {
     const rawIdentifier = String(req.params.id || '');
-    const numberIdentifier = normalizePhone(rawIdentifier);
     const teamId = req.body.teamId || null;
 
     if (teamId) {
-      const teamExists = await Team.exists({ _id: teamId });
+      const teamExists = await db.findTeamById(teamId);
       if (!teamExists) {
         return res.status(404).json({ ok: false, error: 'Team not found' });
       }
     }
 
-    let updated = null;
-    if (mongoose.Types.ObjectId.isValid(rawIdentifier)) {
-      updated = await VirtualNumber.findByIdAndUpdate(
-        rawIdentifier,
-        { $set: { team: teamId } },
-        { new: true, runValidators: true }
-      ).populate('team');
-    }
-
-    if (!updated && numberIdentifier) {
-      updated = await VirtualNumber.findOneAndUpdate(
-        { number: numberIdentifier },
-        { $set: { number: numberIdentifier, team: teamId } },
-        { new: true, upsert: true, setDefaultsOnInsert: true, runValidators: true }
-      ).populate('team');
-    }
+    const updated = await db.assignVirtualNumber(rawIdentifier, teamId, normalizePhone);
 
     if (!updated) {
       return res.status(404).json({ ok: false, error: 'Virtual number not found' });
@@ -772,13 +712,6 @@ app.get('/health', (req, res) => {
 
 async function startServer() {
   try {
-    if (!mongoUri) {
-      console.warn('Missing MONGO_URI in environment variables. MongoDB connection skipped.');
-    } else {
-      await mongoose.connect(mongoUri);
-      console.log('Connected to MongoDB');
-    }
-
     server.listen(port, () => {
       console.log(`Server listening on port ${port}`);
     });

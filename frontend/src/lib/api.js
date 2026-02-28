@@ -33,6 +33,19 @@ export function getAgents() {
   return request('/agents');
 }
 
+export function createAgent(payload) {
+  return request('/agents', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
+export function deleteAgent(agentId) {
+  return request(`/agents/${agentId}`, {
+    method: 'DELETE'
+  });
+}
+
 export function createTeam(payload) {
   return request('/teams', {
     method: 'POST',

@@ -1,4 +1,4 @@
-# Plivio
+﻿# Plivio
 
 Node.js/Express backend and React/Vite frontend for Plivo call routing, team management, webhook handling, virtual number provisioning, and live call monitoring.
 
@@ -21,10 +21,13 @@ copy .env.example .env
 3. Update `.env` with your real values:
    - `AUTH_ID`
    - `AUTH_TOKEN`
-   - `MONGO_URI`
+   - `SUPABASE_URL`
+   - `SUPABASE_SERVICE_ROLE_KEY`
    - `PUBLIC_BASE_URL`
    - `N8N_WEBHOOK_URL`
    - `LEADCONNECTOR_WEBHOOK_URL`
+
+4. In Supabase SQL Editor, run the schema from `supabase-schema.sql`.
 
 ### Frontend
 
